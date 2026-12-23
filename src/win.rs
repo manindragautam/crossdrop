@@ -165,6 +165,7 @@ pub const WM_RBUTTONUP: UINT = 0x0205;
 pub const WM_CONTEXTMENU: UINT = 0x007B;
 pub const WM_APP: UINT = 0x8000;
 pub const WM_TRAYICON: UINT = WM_APP + 1;
+pub const NIN_BALLOONUSERCLICK: UINT = 0x0405;
 
 pub const WS_OVERLAPPED: DWORD = 0x0000_0000;
 pub const WS_CAPTION: DWORD = 0x00C0_0000;
@@ -178,6 +179,8 @@ pub const SW_SHOWNORMAL: c_int = 1;
 pub const SW_SHOW: c_int = 5;
 
 pub const MF_STRING: UINT = 0x0000;
+pub const MF_CHECKED: UINT = 0x0008;
+pub const MF_UNCHECKED: UINT = 0x0000;
 pub const MF_SEPARATOR: UINT = 0x0800;
 pub const TPM_RETURNCMD: UINT = 0x0100;
 pub const TPM_NONOTIFY: UINT = 0x0080;
@@ -671,12 +674,16 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) {
     }
 }
 
-pub fn open_folder(path: &Path) {
+pub fn open_path(path: &Path) {
     if let Ok(c) = CString::new(path.to_string_lossy().as_bytes()) {
         unsafe {
             ShellExecuteA(ptr::null_mut(), c"open".as_ptr(), c.as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL);
         }
     }
+}
+
+pub fn open_folder(path: &Path) {
+    open_path(path);
 }
 
 pub fn show_error_box(msg: &str) {
@@ -694,35 +701,59 @@ pub fn ask_yes_no(title: &str, msg: &str) -> bool {
     unsafe { MessageBoxA(ptr::null_mut(), cm.as_ptr(), ct.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
 }
 
-pub fn ensure_firewall_rule(port: u16) {
+fn allow_public_file_path() -> std::path::PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    base.join("crossdrop").join("allow_public.txt")
+}
+
+pub fn load_allow_public() -> bool {
+    std::fs::read_to_string(allow_public_file_path())
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+pub fn save_allow_public(allow: bool) {
+    let path = allow_public_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, if allow { "1" } else { "0" });
+}
+
+pub fn ensure_firewall_rule(port: u16, allow_public: bool, force_update: bool) {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let has_block = Command::new("netsh")
-        .args(["advfirewall", "firewall", "show", "rule", "name=crossdrop.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    let has_allow = Command::new("netsh")
-        .args(["advfirewall", "firewall", "show", "rule", "name=crossdrop"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    if !force_update {
+        let has_block = Command::new("netsh")
+            .args(["advfirewall", "firewall", "show", "rule", "name=crossdrop.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let has_allow = Command::new("netsh")
+            .args(["advfirewall", "firewall", "show", "rule", "name=crossdrop"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
 
-    if !has_block && has_allow {
-        return;
+        if !has_block && has_allow {
+            return;
+        }
     }
 
+    let profile = if allow_public { "private,public" } else { "private" };
     let params = format!(
         "/c netsh advfirewall firewall delete rule name=\"crossdrop.exe\" & \
          netsh advfirewall firewall delete rule name=\"crossdrop\" & \
          netsh advfirewall firewall add rule name=\"crossdrop\" dir=in action=allow \
-         protocol=TCP localport={port} profile=private"
+         protocol=TCP localport={port} profile={profile}"
     );
     let Ok(cparams) = CString::new(params) else { return };
     let mut sei = SHELLEXECUTEINFOA {

@@ -1,13 +1,10 @@
 [package]
 name = "crossdrop"
-version = "0.3.0"
+version = "0.2.2"
 edition = "2021"
 authors = ["Manindra Gautam <manindragautamofficial@gmail.com>"]
 description = "Memory-safe native Windows 11 tray app for secure iPhone <-> PC Wi-Fi file transfers"
 license = "MIT"
-
-[dependencies]
-native-tls = "0.2"
 
 [profile.release]
 opt-level = "z"

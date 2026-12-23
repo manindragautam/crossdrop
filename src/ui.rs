@@ -282,7 +282,7 @@ pub struct MainWinCallbacks {
 struct MainWinState {
     url: String,
     is_public: bool,
-    is_https: bool,
+    allow_public: bool,
     qr: Option<QrCode>,
     dark: bool,
     dpi: i32,
@@ -321,7 +321,11 @@ unsafe extern "system" fn main_win_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: L
             let border = if st.dark { rgb(58, 58, 64) } else { rgb(224, 226, 232) };
             let text = if st.dark { rgb(245, 245, 247) } else { rgb(24, 24, 27) };
             let muted = if st.dark { rgb(158, 158, 166) } else { rgb(100, 108, 120) };
-            let status_color = if st.is_public && !st.is_https { rgb(245, 158, 11) } else { rgb(34, 197, 94) };
+            let status_color = if st.is_public && !st.allow_public {
+                rgb(245, 158, 11)
+            } else {
+                rgb(34, 197, 94)
+            };
             let accent = if st.hover == 2 { rgb(37, 99, 235) } else { rgb(59, 130, 246) };
             let sec_bg = if st.dark {
                 if st.hover == 1 { rgb(64, 64, 70) } else { rgb(48, 48, 54) }
@@ -365,11 +369,11 @@ unsafe extern "system" fn main_win_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: L
             DeleteObject(gn);
 
             SelectObject(hdc, st.f_sub);
-            SetTextColor(hdc, if st.is_public && !st.is_https { status_color } else { muted });
-            let subtitle = match (st.is_public, st.is_https) {
-                (true, true) => "Public Wi-Fi · HTTPS · Key Protected",
-                (false, true) => "Private Wi-Fi · HTTPS · Key Protected",
-                (true, false) => "Public Wi-Fi · HTTP · Key Protected",
+            SetTextColor(hdc, if st.is_public && !st.allow_public { status_color } else { muted });
+            let subtitle = match (st.is_public, st.allow_public) {
+                (true, true) => "Public Wi-Fi · Allowed · Key Protected",
+                (true, false) => "Public Wi-Fi · Blocked by Firewall",
+                (false, true) => "Private Wi-Fi · Public Allowed",
                 (false, false) => "Private Wi-Fi · Key Protected",
             };
             draw_text(hdc, subtitle, RECT { left: sc(78), top: sc(37), right: cr.right - sc(20), bottom: sc(55) }, DT_SINGLELINE | DT_NOPREFIX);
@@ -533,12 +537,12 @@ pub fn update_main_window_url(url: &str) {
     }
 }
 
-pub fn show_main_window(url: &str, is_https: bool, cb: MainWinCallbacks) {
+pub fn show_main_window(url: &str, allow_public: bool, cb: MainWinCallbacks) {
     unsafe {
         let hwnd = *ptr::addr_of!(MAIN_HWND);
         if !hwnd.is_null() && IsWindow(hwnd) != 0 {
             if let Some(st) = (*ptr::addr_of_mut!(MAIN_WIN_STATE)).as_mut() {
-                st.is_https = is_https;
+                st.allow_public = allow_public;
             }
             update_main_window_url(url);
             apply_dwm_style(hwnd, is_dark_mode());
@@ -567,7 +571,7 @@ pub fn show_main_window(url: &str, is_https: bool, cb: MainWinCallbacks) {
         *ptr::addr_of_mut!(MAIN_WIN_STATE) = Some(MainWinState {
             url: url.to_string(),
             is_public: is_public_network(),
-            is_https,
+            allow_public,
             qr: QrCode::encode(url),
             dark,
             dpi,
