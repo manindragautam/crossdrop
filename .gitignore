@@ -2,3 +2,5 @@
 *.exe
 dist/
 build/
+target/
+crossdrop.egg-info/
