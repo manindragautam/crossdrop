@@ -316,6 +316,7 @@ extern "system" {
     pub fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: BOOL) -> BOOL;
     pub fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> c_int;
     pub fn DrawTextA(hDC: HDC, lpchText: *const c_char, cchText: c_int, lprc: *mut RECT, format: UINT) -> c_int;
+    pub fn DrawTextW(hDC: HDC, lpchText: *const u16, cchText: c_int, lprc: *mut RECT, format: UINT) -> c_int;
     pub fn LoadIconA(hInstance: HINSTANCE, lpIconName: *const c_char) -> HICON;
     pub fn LoadImageA(
         hInst: HINSTANCE,
@@ -684,15 +685,20 @@ pub fn show_error_box(msg: &str) {
 }
 
 pub fn ensure_firewall_rule(port: u16) {
+    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let has_block = Command::new("netsh")
         .args(["advfirewall", "firewall", "show", "rule", "name=crossdrop.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
     let has_allow = Command::new("netsh")
         .args(["advfirewall", "firewall", "show", "rule", "name=crossdrop"])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -736,7 +742,11 @@ pub fn ensure_firewall_rule(port: u16) {
 
 /// Returns true if the active network connection appears to be marked as Public.
 pub fn is_public_network() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let Ok(out) = std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
             "-NonInteractive",

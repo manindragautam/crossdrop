@@ -4,7 +4,6 @@
 //! - Companion QR window with pairing key protection, Regenerate Key button,
 //!   Public Wi-Fi warning badge, and crisp vector startup checkbox
 
-use std::ffi::CString;
 use std::ptr;
 use std::sync::Mutex;
 
@@ -24,8 +23,8 @@ unsafe fn draw_rounded_rect(hdc: HDC, rc: RECT, r: i32, fill: COLORREF, border: 
 }
 
 unsafe fn draw_text(hdc: HDC, text: &str, mut rc: RECT, flags: UINT) {
-    let Ok(c) = CString::new(text) else { return };
-    DrawTextA(hdc, c.as_ptr(), -1, &mut rc, flags);
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    DrawTextW(hdc, wide.as_ptr(), wide.len() as i32, &mut rc, flags);
 }
 
 /* ---------- Modern Incoming File Accept Card ---------- */
