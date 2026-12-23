@@ -241,7 +241,10 @@ pub const CF_TEXT: UINT = 1;
 pub const GMEM_MOVEABLE: UINT = 0x0002;
 pub const SEE_MASK_NOCLOSEPROCESS: DWORD = 0x0000_0040;
 pub const MB_OK: UINT = 0;
+pub const MB_YESNO: UINT = 0x04;
 pub const MB_ICONERROR: UINT = 0x10;
+pub const MB_ICONQUESTION: UINT = 0x20;
+pub const IDYES: c_int = 6;
 pub const CSIDL_PROGRAMS: c_int = 0x0002;
 pub const COINIT_APARTMENTTHREADED: DWORD = 0x2;
 pub const CLSCTX_INPROC_SERVER: DWORD = 0x1;
@@ -682,6 +685,13 @@ pub fn show_error_box(msg: &str) {
             MessageBoxA(ptr::null_mut(), c.as_ptr(), c"crossdrop".as_ptr(), MB_OK | MB_ICONERROR);
         }
     }
+}
+
+pub fn ask_yes_no(title: &str, msg: &str) -> bool {
+    let (Ok(ct), Ok(cm)) = (CString::new(title), CString::new(msg)) else {
+        return false;
+    };
+    unsafe { MessageBoxA(ptr::null_mut(), cm.as_ptr(), ct.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
 }
 
 pub fn ensure_firewall_rule(port: u16) {

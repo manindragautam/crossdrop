@@ -1,6 +1,7 @@
-//! Secure, multithreaded HTTP/1.1 server for crossdrop.
+//! Secure, multithreaded HTTP/HTTPS (Windows SChannel) server for crossdrop.
 //!
 //! Security hardening for private & public Wi-Fi:
+//! - Optional TLS/HTTPS using a local Root CA + Windows SChannel (`native-tls`)
 //! - CSPRNG pairing key (`?k=<token>`, `X-CrossDrop-Key` header, or `HttpOnly; SameSite=Strict` cookie)
 //! - Constant-time token comparison (`ct_eq`)
 //! - Per-IP rate limiting (5 failures/min -> 5 min lockout)
@@ -11,14 +12,17 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 
+use native_tls::TlsAcceptor;
+
 use crate::security::{ct_eq, resolve_contained_file, sanitize_filename, RateLimiter};
+use crate::tls::read_ca_cer;
 use crate::ui::prompt_accept_card;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -32,6 +36,7 @@ pub struct ServerState {
     pub token: RwLock<String>,
     pub limiter: RateLimiter,
     pub active_clients: AtomicUsize,
+    pub tls: Option<TlsAcceptor>,
     pub notify_fn: fn(&str, &str),
 }
 
@@ -44,6 +49,10 @@ impl ServerState {
         if let Ok(mut t) = self.token.write() {
             *t = new_tok;
         }
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.tls.is_some()
     }
 }
 
@@ -61,7 +70,21 @@ pub fn run_server(listener: TcpListener, state: Arc<ServerState>) {
             let _guard = ClientGuard(&st);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-            handle_client(stream, &st);
+            let peer_ip = stream
+                .peer_addr()
+                .map(|a| a.ip())
+                .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+
+            if let Some(acceptor) = &st.tls {
+                match acceptor.accept(stream) {
+                    Ok(tls_stream) => handle_conn(tls_stream, peer_ip, &st),
+                    Err(_) => {
+                        // Client rejected untrusted cert or closed TLS handshake
+                    }
+                }
+            } else {
+                handle_conn(stream, peer_ip, &st);
+            }
         });
     }
 }
@@ -73,20 +96,21 @@ impl Drop for ClientGuard<'_> {
     }
 }
 
-fn handle_client(stream: TcpStream, state: &ServerState) {
-    let peer_ip = stream
-        .peer_addr()
-        .map(|a| a.ip())
-        .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+fn handle_conn<S: Read + Write>(stream: S, peer_ip: IpAddr, state: &ServerState) {
+    let mut reader = BufReader::with_capacity(IO_BUF_SIZE, stream);
 
     if state.limiter.is_locked(peer_ip) {
-        let mut s = stream;
-        send_response(&mut s, 429, "Too Many Requests", "text/plain; charset=utf-8", b"Too many invalid attempts. Try again in 5 minutes.", &[]);
+        send_response(
+            reader.get_mut(),
+            429,
+            "Too Many Requests",
+            "text/plain; charset=utf-8",
+            b"Too many invalid attempts. Try again in 5 minutes.",
+            &[],
+        );
         return;
     }
 
-    let mut reader = BufReader::with_capacity(IO_BUF_SIZE, stream.try_clone().unwrap_or_else(|_| return_panic_impossible()));
-    // Read request line
     let mut request_line = String::new();
     match read_bounded_line(&mut reader, 2048, &mut request_line) {
         Ok(n) if n > 0 => {}
@@ -95,8 +119,9 @@ fn handle_client(stream: TcpStream, state: &ServerState) {
     let mut parts = request_line.split_whitespace();
     let Some(method) = parts.next() else { return };
     let Some(raw_target) = parts.next() else { return };
+    let method = method.to_string();
+    let raw_target = raw_target.to_string();
 
-    // Read headers
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut total_hdr = request_line.len();
     loop {
@@ -104,15 +129,27 @@ fn handle_client(stream: TcpStream, state: &ServerState) {
         match read_bounded_line(&mut reader, 4096, &mut line) {
             Ok(0) => return,
             Err(_) => {
-                let mut s = stream;
-                send_response(&mut s, 431, "Request Header Fields Too Large", "text/plain", b"Header too large", &[]);
+                send_response(
+                    reader.get_mut(),
+                    431,
+                    "Request Header Fields Too Large",
+                    "text/plain",
+                    b"Header too large",
+                    &[],
+                );
                 return;
             }
             Ok(n) => {
                 total_hdr += n;
                 if total_hdr > MAX_HEADER_BYTES {
-                    let mut s = stream;
-                    send_response(&mut s, 431, "Request Header Fields Too Large", "text/plain", b"Headers too large", &[]);
+                    send_response(
+                        reader.get_mut(),
+                        431,
+                        "Request Header Fields Too Large",
+                        "text/plain",
+                        b"Headers too large",
+                        &[],
+                    );
                     return;
                 }
                 let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -128,8 +165,25 @@ fn handle_client(stream: TcpStream, state: &ServerState) {
 
     let (path, query) = match raw_target.split_once('?') {
         Some((p, q)) => (p, q),
-        None => (raw_target, ""),
+        None => (raw_target.as_str(), ""),
     };
+
+    // Public CA certificate download is intentionally unauthenticated (contains no secret key)
+    if method == "GET" && path == "/ca.cer" {
+        if let Some(ca_bytes) = read_ca_cer() {
+            send_response(
+                reader.get_mut(),
+                200,
+                "OK",
+                "application/x-x509-ca-cert",
+                &ca_bytes,
+                &[("Content-Disposition", "attachment; filename=\"crossdrop-CA.cer\"")],
+            );
+        } else {
+            send_response(reader.get_mut(), 404, "Not Found", "text/plain", b"HTTPS not enabled", &[]);
+        }
+        return;
+    }
 
     let expected_tok = state.current_token();
     let q_tok = query_param(query, "k");
@@ -138,25 +192,39 @@ fn handle_client(stream: TcpStream, state: &ServerState) {
     let supplied_tok = q_tok.as_deref().or(h_tok.as_deref()).or(c_tok.as_deref());
 
     let authed = supplied_tok.is_some_and(|t| ct_eq(t, &expected_tok));
-    let mut out = stream;
-
     if !authed {
-        // Avoid locking out normal browser favicon probes
         if path != "/favicon.ico" {
             state.limiter.record_failure(peer_ip);
         }
-        send_response(&mut out, 401, "Unauthorized", "text/html; charset=utf-8", UNAUTHORIZED_HTML.as_bytes(), &[]);
+        send_response(
+            reader.get_mut(),
+            401,
+            "Unauthorized",
+            "text/html; charset=utf-8",
+            UNAUTHORIZED_HTML.as_bytes(),
+            &[],
+        );
         return;
     }
 
     state.limiter.record_success(peer_ip);
 
-    match (method, path) {
+    match (method.as_str(), path) {
         ("GET", "/") => {
-            let cookie_hdr = format!("cd_tok={expected_tok}; Path=/; HttpOnly; SameSite=Strict");
-            let html = HTML_PAGE.replace("__TOKEN__", &expected_tok);
+            let secure_attr = if state.is_https() { "; Secure" } else { "" };
+            let cookie_hdr = format!("cd_tok={expected_tok}; Path=/; HttpOnly; SameSite=Strict{secure_attr}");
+            let mode_badge = if state.is_https() {
+                "<span class=\"badge\">HTTPS · Paired</span>"
+            } else {
+                "<span class=\"badge\">Paired</span>"
+            };
+            let tls_card = if state.is_https() { TLS_CARD_HTML } else { "" };
+            let html = HTML_PAGE
+                .replace("__TOKEN__", &expected_tok)
+                .replace("__MODE_BADGE__", mode_badge)
+                .replace("__TLS_CARD__", tls_card);
             send_response(
-                &mut out,
+                reader.get_mut(),
                 200,
                 "OK",
                 "text/html; charset=utf-8",
@@ -164,23 +232,19 @@ fn handle_client(stream: TcpStream, state: &ServerState) {
                 &[("Set-Cookie", cookie_hdr.as_str())],
             );
         }
-        ("GET", "/api/files") => handle_list_files(&mut out, &state.drop_dir),
+        ("GET", "/api/files") => handle_list_files(reader.get_mut(), &state.drop_dir),
         ("GET", p) if p.starts_with("/download/") => {
             let encoded = &p["/download/".len()..];
-            handle_download(&mut out, &state.drop_dir, encoded);
+            handle_download(reader.get_mut(), &state.drop_dir, encoded);
         }
         ("POST", "/api/upload") | ("POST", "/upload") => {
-            handle_upload(&mut reader, &mut out, state, query, &headers, peer_ip);
+            handle_upload(&mut reader, state, query, &headers, peer_ip);
         }
-        _ => send_response(&mut out, 404, "Not Found", "text/plain", b"Not found", &[]),
+        _ => send_response(reader.get_mut(), 404, "Not Found", "text/plain", b"Not found", &[]),
     }
 }
 
-fn return_panic_impossible() -> TcpStream {
-    unreachable!("TcpStream::try_clone failed unexpectedly")
-}
-
-fn read_bounded_line(reader: &mut BufReader<TcpStream>, max: usize, out: &mut String) -> std::io::Result<usize> {
+fn read_bounded_line<R: Read>(reader: &mut BufReader<R>, max: usize, out: &mut String) -> std::io::Result<usize> {
     out.clear();
     let mut total = 0;
     loop {
@@ -202,8 +266,8 @@ fn read_bounded_line(reader: &mut BufReader<TcpStream>, max: usize, out: &mut St
     }
 }
 
-fn send_response(
-    stream: &mut TcpStream,
+fn send_response<W: Write>(
+    stream: &mut W,
     status: u16,
     reason: &str,
     ctype: &str,
@@ -233,6 +297,7 @@ fn send_response(
     if !body.is_empty() {
         let _ = stream.write_all(body);
     }
+    let _ = stream.flush();
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -323,10 +388,9 @@ fn format_size(bytes: u64) -> String {
 
 fn has_extension(name: &str) -> bool {
     let Some((_, ext)) = name.rsplit_once('.') else { return false };
-    if ext.is_empty() || ext.len() > 8 || name.starts_with('.') && name.matches('.').count() == 1 {
+    if ext.is_empty() || ext.len() > 8 || (name.starts_with('.') && name.matches('.').count() == 1) {
         return false;
     }
-    // Avoid treating timestamp suffixes like ".51" in "23.11.51" as extensions
     ext.bytes().all(|b| b.is_ascii_alphanumeric()) && ext.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
@@ -394,7 +458,7 @@ fn unique_dest_path(drop_dir: &Path, safe_name: &str) -> PathBuf {
     first
 }
 
-fn handle_list_files(out: &mut TcpStream, drop_dir: &Path) {
+fn handle_list_files<W: Write>(out: &mut W, drop_dir: &Path) {
     let mut entries = Vec::new();
     if let Ok(rd) = fs::read_dir(drop_dir) {
         for item in rd.flatten() {
@@ -417,7 +481,7 @@ fn handle_list_files(out: &mut TcpStream, drop_dir: &Path) {
     send_response(out, 200, "OK", "application/json", json.as_bytes(), &[]);
 }
 
-fn handle_download(out: &mut TcpStream, drop_dir: &Path, encoded_name: &str) {
+fn handle_download<W: Write>(out: &mut W, drop_dir: &Path, encoded_name: &str) {
     let safe = sanitize_filename(&url_decode(encoded_name));
     let Some(full) = resolve_contained_file(drop_dir, &safe) else {
         send_response(out, 404, "Not Found", "text/plain", b"Not found", &[]);
@@ -452,11 +516,11 @@ fn handle_download(out: &mut TcpStream, drop_dir: &Path, encoded_name: &str) {
             Err(_) => break,
         }
     }
+    let _ = out.flush();
 }
 
-fn handle_upload(
-    reader: &mut BufReader<TcpStream>,
-    out: &mut TcpStream,
+fn handle_upload<S: Read + Write>(
+    reader: &mut BufReader<S>,
     state: &ServerState,
     query: &str,
     headers: &[(String, String)],
@@ -465,15 +529,15 @@ fn handle_upload(
     let content_len: u64 = match header_value(headers, "content-length").and_then(|v| v.parse().ok()) {
         Some(n) if n > 0 && n <= MAX_UPLOAD_BYTES => n,
         Some(0) => {
-            send_response(out, 400, "Bad Request", "text/plain", b"Empty upload", &[]);
+            send_response(reader.get_mut(), 400, "Bad Request", "text/plain", b"Empty upload", &[]);
             return;
         }
         Some(_) => {
-            send_response(out, 413, "Payload Too Large", "text/plain", b"File exceeds 4 GB limit", &[]);
+            send_response(reader.get_mut(), 413, "Payload Too Large", "text/plain", b"File exceeds 4 GB limit", &[]);
             return;
         }
         None => {
-            send_response(out, 411, "Length Required", "text/plain", b"Content-Length required", &[]);
+            send_response(reader.get_mut(), 411, "Length Required", "text/plain", b"Content-Length required", &[]);
             return;
         }
     };
@@ -484,7 +548,6 @@ fn handle_upload(
         .unwrap_or_default();
     let mut safe = sanitize_filename(&raw_name);
 
-    // Read small magic-byte sniff buffer before showing Accept prompt
     let sniff_want = (content_len as usize).min(64);
     let mut sniff = vec![0u8; sniff_want];
     let sniff_read = read_exact_up_to(reader, &mut sniff);
@@ -499,14 +562,14 @@ fn handle_upload(
 
     let size_str = format_size(content_len);
     if !state.auto_accept && !prompt_accept_card(&safe, &size_str, &peer_ip.to_string()) {
-        send_response(out, 403, "Forbidden", "text/plain", b"Declined by user", &[]);
+        send_response(reader.get_mut(), 403, "Forbidden", "text/plain", b"Declined by user", &[]);
         return;
     }
 
     let dest = unique_dest_path(&state.drop_dir, &safe);
     let tmp = dest.with_extension("crossdrop.part");
     let Ok(mut file) = File::create(&tmp) else {
-        send_response(out, 500, "Internal Error", "text/plain", b"Cannot write file", &[]);
+        send_response(reader.get_mut(), 500, "Internal Error", "text/plain", b"Cannot write file", &[]);
         return;
     };
 
@@ -514,7 +577,7 @@ fn handle_upload(
     if !sniff.is_empty() {
         if file.write_all(&sniff).is_err() {
             let _ = fs::remove_file(&tmp);
-            send_response(out, 500, "Internal Error", "text/plain", b"Write error", &[]);
+            send_response(reader.get_mut(), 500, "Internal Error", "text/plain", b"Write error", &[]);
             return;
         }
         written += sniff.len() as u64;
@@ -528,7 +591,7 @@ fn handle_upload(
             Ok(n) => {
                 if file.write_all(&buf[..n]).is_err() {
                     let _ = fs::remove_file(&tmp);
-                    send_response(out, 500, "Internal Error", "text/plain", b"Write error", &[]);
+                    send_response(reader.get_mut(), 500, "Internal Error", "text/plain", b"Write error", &[]);
                     return;
                 }
                 written += n as u64;
@@ -539,13 +602,13 @@ fn handle_upload(
 
     if written != content_len {
         let _ = fs::remove_file(&tmp);
-        send_response(out, 400, "Bad Request", "text/plain", b"Incomplete upload", &[]);
+        send_response(reader.get_mut(), 400, "Bad Request", "text/plain", b"Incomplete upload", &[]);
         return;
     }
 
     if fs::rename(&tmp, &dest).is_err() {
         let _ = fs::remove_file(&tmp);
-        send_response(out, 500, "Internal Error", "text/plain", b"Finalize error", &[]);
+        send_response(reader.get_mut(), 500, "Internal Error", "text/plain", b"Finalize error", &[]);
         return;
     }
 
@@ -553,10 +616,10 @@ fn handle_upload(
     (state.notify_fn)("crossdrop - File Received", &msg);
 
     let resp = format!("{{\"ok\":true,\"file\":\"{}\",\"bytes\":{written}}}", json_escape(&safe));
-    send_response(out, 200, "OK", "application/json", resp.as_bytes(), &[]);
+    send_response(reader.get_mut(), 200, "OK", "application/json", resp.as_bytes(), &[]);
 }
 
-fn read_exact_up_to(reader: &mut BufReader<TcpStream>, buf: &mut [u8]) -> usize {
+fn read_exact_up_to<R: Read>(reader: &mut BufReader<R>, buf: &mut [u8]) -> usize {
     let mut got = 0;
     while got < buf.len() {
         match reader.read(&mut buf[got..]) {
@@ -567,13 +630,21 @@ fn read_exact_up_to(reader: &mut BufReader<TcpStream>, buf: &mut [u8]) -> usize 
     got
 }
 
-const UNAUTHORIZED_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+const UNAUTHORIZED_HTML: &str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>crossdrop - Pairing Required</title>
 <style>body{margin:0;padding:32px 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0f1115;color:#eef1f6;text-align:center}
 .card{max-width:420px;margin:60px auto;background:#171a21;border:1px solid #262b36;border-radius:16px;padding:24px}
 h1{margin:0 0 8px;font-size:20px}p{margin:0;color:#9aa3b2;font-size:14px;line-height:1.5}</style></head>
 <body><div class="card"><h1>Pairing Key Required</h1>
-<p>Scan the QR code in the <b>crossdrop</b> tray window on your Windows PC to connect securely.</p></div></body></html>"#;
+<p>Scan the QR code in the <b>crossdrop</b> tray window on your Windows PC to connect securely.</p></div></body></html>"##;
+
+const TLS_CARD_HTML: &str = r##"<div class="card"><div class="ctitle">One-Time iPhone HTTPS Trust</div>
+<div class="steps">
+<b>1.</b> Tap <b>Download CA Certificate</b> below &rarr; tap <b>Allow</b>.<br>
+<b>2.</b> Open iPhone <b>Settings</b> &rarr; <b>Profile Downloaded</b> &rarr; tap <b>Install</b>.<br>
+<b>3.</b> Go to <b>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</b> &rarr; turn ON <b>crossdrop Local CA</b>.
+</div>
+<a class="btn btn-sec" href="/ca.cer" style="margin-top:12px">Download CA Certificate (iPhone)</a></div>"##;
 
 const HTML_PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>crossdrop</title>
@@ -584,7 +655,10 @@ const HTML_PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="
 h1{margin:0 0 4px;font-size:24px;letter-spacing:-0.02em}
 .sub{color:var(--muted);font-size:13px;margin-bottom:20px}
 .card{background:var(--card);border:1px solid #262b36;border-radius:16px;padding:18px;margin-bottom:16px}
+.ctitle{font-weight:600;font-size:15px;margin-bottom:8px}
+.steps{font-size:13px;color:var(--muted);line-height:1.65}
 .btn{display:flex;align-items:center;justify-content:center;width:100%;padding:14px 16px;border-radius:12px;background:var(--accent);color:#fff;font-weight:600;font-size:15px;border:none;cursor:pointer;text-decoration:none}
+.btn-sec{background:#262b36}
 .btn:active{opacity:.85}
 input[type=file]{display:none}
 .bar{height:8px;background:#262b36;border-radius:99px;overflow:hidden;margin-top:12px;display:none}
@@ -598,25 +672,31 @@ input[type=file]{display:none}
 .dl{color:var(--accent);font-size:13px;font-weight:600;text-decoration:none;white-space:nowrap}
 .empty{color:var(--muted);font-size:13px;padding:6px 0}
 .badge{display:inline-block;margin-left:8px;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:600;background:#163022;color:#4ade80;vertical-align:middle}
+.urlbox{background:#0f1115;border:1px solid #262b36;border-radius:10px;padding:10px 12px;font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all;margin:10px 0;-webkit-user-select:all;user-select:all}
 </style></head><body><div class="wrap">
-<h1>crossdrop <span class="badge">Paired</span></h1>
+<h1>crossdrop __MODE_BADGE__</h1>
 <div class="sub">Direct Wi-Fi transfer &middot; iPhone &harr; Windows PC</div>
 <div class="card">
 <label class="btn" for="picker">Choose Photos or Files to Send</label>
 <input id="picker" type="file" multiple>
 <div class="bar" id="bar"><div class="fill" id="fill"></div></div>
 <div id="status">Ready</div></div>
-<div class="card"><div style="font-weight:600;font-size:14px;margin-bottom:8px">Files on PC</div>
-<ul class="list" id="list"><li class="empty">Loading...</li></ul></div>
-<div class="card"><div style="font-weight:600;font-size:15px;margin-bottom:8px">iPhone Share Sheet Shortcut</div>
-<div class="meta" style="margin-bottom:10px;white-space:normal;line-height:1.5">
-1. Open <b>Shortcuts</b> app &rarr; tap <b>+</b> &rarr; rename to <b>CrossDrop</b>.<br>
-2. Add action <b>Get Contents of URL</b> and paste this URL (includes your pairing key):</div>
-<div id="scurl" style="background:#0f1115;border:1px solid #262b36;border-radius:10px;padding:10px 12px;font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all;margin-bottom:10px;-webkit-user-select:all;user-select:all"></div>
-<div class="meta" style="margin-bottom:12px;white-space:normal;line-height:1.5">
-3. Set <b>Method</b> to <b>POST</b>, Header <b>X-Filename</b> &rarr; <i>Shortcut Input (Name)</i>, Body <b>File</b> &rarr; <i>Shortcut Input</i>.<br>
-4. Tap <b>Nowhere</b> at the top &rarr; enable <b>Share Sheet</b>.</div>
-<button class="btn" style="background:#262b36" onclick="copyShortcut()" id="scbtn">Copy Shortcut URL</button></div>
+<div class="card"><div class="ctitle">Files on PC</div>
+<ul class="list" id="list"><li class="empty">Loading...</li></ul>
+<div class="steps" style="margin-top:8px;font-size:12px">Tap <b>Save</b> next to any file, then check the <b>&darr;</b> icon in Safari or the <b>Files</b> app &rarr; <b>Downloads</b>.</div></div>
+__TLS_CARD__
+<div class="card"><div class="ctitle">One-Tap iPhone Share Sheet Shortcut</div>
+<div class="steps">
+<b>1.</b> Open <b>Shortcuts</b> &rarr; tap <b>+</b> &rarr; rename it to <b>CrossDrop</b>.<br>
+<b>2.</b> Add action <b>Get Contents of URL</b> and paste this URL:</div>
+<div id="scurl" class="urlbox"></div>
+<div class="steps" style="margin-bottom:12px">
+<b>3.</b> Tap the arrow on the action &rarr; set <b>Method</b> to <b>POST</b>.<br>
+<b>4.</b> Under <b>Headers</b>, add key <b>X-Filename</b> &rarr; tap value &rarr; choose <i>Shortcut Input</i> &rarr; tap it and pick <b>Name</b>.<br>
+<b>5.</b> Set <b>Request Body</b> to <b>File</b> &rarr; choose <i>Shortcut Input</i>.<br>
+<b>6.</b> Tap <b>Nowhere</b> (or <b>(i)</b> at the bottom) &rarr; enable <b>Show in Share Sheet</b>.
+</div>
+<button class="btn btn-sec" onclick="copyShortcut()" id="scbtn">Copy Shortcut URL</button></div>
 </div><script>
 const tok="__TOKEN__";
 const scUrl=location.origin+"/upload?k="+encodeURIComponent(tok);
