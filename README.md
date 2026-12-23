@@ -84,6 +84,22 @@ Output binary: `target\release\crossdrop.exe` (stripped, LTO-optimized standalon
 
 ---
 
+## Roadmap
+
+- [x] Memory-safe Rust + Win32 standalone tray app
+- [x] Persistent CSPRNG pairing key, rate limiting & strict HTTP security headers
+- [x] Dynamic mDNS `.local` URL + live QR code window + Regenerate Key
+- [x] Private / Public Wi-Fi firewall toggle from tray menu
+- [x] Clickable received-file toast notifications (opens images/videos directly)
+- [x] Magic-byte file extension detection for iOS Shortcuts
+- [ ] Drag-and-drop sending onto tray icon / companion window
+- [ ] **Android support** (Android Quick Share / Nearby Share protocol exploration & LAN interoperability)
+- [ ] Clipboard sync (text & links between phone and PC)
+- [ ] Unified local Firewall / Port Manager panel
+- [ ] Optional `winget` package / commercial code signing
+
+---
+
 ## License
 
 MIT © [Manindra Gautam](https://github.com/manindragautam)
