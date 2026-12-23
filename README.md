@@ -30,7 +30,9 @@ No cloud. No App Store app. No CA certificate setup. No Python or .NET runtime. 
   - Auto-creates a **Start Menu shortcut** for Windows Search.
   - Auto-enables **Run on Startup** (toggleable inside the QR window).
 - **Smart file extension detection:** Automatically sniffs magic bytes (`.mp4`, `.mov`, `.heic`, `.jpg`, `.png`, `.gif`, `.webp`, `.pdf`, `.zip`, `.mp3`, `.wav`, `.gz`) when iOS Shortcuts omits extensions.
-- **Two-way transfer:** Send from **iPhone → Windows** and download files from **Windows → iPhone** right inside Safari.
+- **Two-way transfer:**
+  - **iPhone → Windows:** send photos, videos, or files from Safari or the one-tap iOS Share Sheet Shortcut.
+  - **Windows → iPhone:** drag & drop files onto the QR window **or** right-click any file → **Send to → crossdrop** (zero-copy sharing directly under **Files on PC**).
 
 ---
 
@@ -92,7 +94,7 @@ Output binary: `target\release\crossdrop.exe` (stripped, LTO-optimized standalon
 - [x] Private / Public Wi-Fi firewall toggle from tray menu
 - [x] Clickable received-file toast notifications (opens images/videos directly)
 - [x] Magic-byte file extension detection for iOS Shortcuts
-- [ ] Drag-and-drop sending onto tray icon / companion window
+- [x] Drag-and-drop sending onto QR window & Windows Explorer **Send to → crossdrop**
 - [ ] **Android support** (Android Quick Share / Nearby Share protocol exploration & LAN interoperability)
 - [ ] Clipboard sync (text & links between phone and PC)
 - [ ] Unified local Firewall / Port Manager panel
