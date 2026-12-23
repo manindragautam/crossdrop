@@ -568,7 +568,7 @@ fn handle_upload<S: Read + Write>(
     }
 
     (state.on_received_fn)(&dest);
-    let msg = format!("{safe} ({size_str}) saved — click to open");
+    let msg = format!("{safe} ({size_str}) saved - click to open");
     (state.notify_fn)("crossdrop - File Received", &msg);
 
     let resp = format!("{{\"ok\":true,\"file\":\"{}\",\"bytes\":{written}}}", json_escape(&safe));
