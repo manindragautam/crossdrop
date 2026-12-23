@@ -77,10 +77,23 @@ static const char *HTML_PAGE =
 "<div id='status'>Ready</div></div>"
 "<div class='card'><div style='font-weight:600;font-size:14px;margin-bottom:8px'>Files on PC</div>"
 "<ul class='list' id='list'><li class='empty'>Loading...</li></ul></div>"
-"<div class='card'><div style='font-weight:600;font-size:14px;margin-bottom:6px'>iPhone Share Sheet Shortcut</div>"
-"<div class='meta' style='margin-bottom:10px;white-space:normal'>Use this URL in Apple Shortcuts (POST &rarr; File: Shortcut Input, Header X-Filename: Name):</div>"
-"<button class='btn' style='background:#262b36' onclick=\"navigator.clipboard.writeText(location.origin+'/upload');this.textContent='Copied!'\" id='scbtn'>Copy Shortcut URL</button></div>"
+"<div class='card'><div style='font-weight:600;font-size:15px;margin-bottom:8px'>iPhone Share Sheet Shortcut</div>"
+"<div class='meta' style='margin-bottom:10px;white-space:normal;line-height:1.5'>"
+"1. Open <b>Shortcuts</b> app &rarr; tap <b>+</b> &rarr; rename to <b>CrossDrop</b>.<br>"
+"2. Add action <b>Get Contents of URL</b> and paste this URL:</div>"
+"<div id='scurl' style='background:#0f1115;border:1px solid #262b36;border-radius:10px;padding:10px 12px;font-family:ui-monospace,Menlo,monospace;font-size:13px;word-break:break-all;margin-bottom:10px;-webkit-user-select:all;user-select:all'></div>"
+"<div class='meta' style='margin-bottom:12px;white-space:normal;line-height:1.5'>"
+"3. Set <b>Method</b> to <b>POST</b>, Header <b>X-Filename</b> &rarr; <i>Shortcut Input (Name)</i>, Body <b>File</b> &rarr; <i>Shortcut Input</i>.<br>"
+"4. Tap <b>Nowhere</b> at the top &rarr; enable <b>Share Sheet</b>.</div>"
+"<button class='btn' style='background:#262b36' onclick='copyShortcut()' id='scbtn'>Copy Shortcut URL</button></div>"
 "</div><script>"
+"const scUrl=location.origin+'/upload';document.getElementById('scurl').textContent=scUrl;"
+"function copyShortcut(){const b=document.getElementById('scbtn');"
+"const done=()=>{b.textContent='Copied!';setTimeout(()=>b.textContent='Copy Shortcut URL',2000);};"
+"const fallback=()=>{const t=document.createElement('textarea');t.value=scUrl;"
+"t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.focus();t.select();"
+"try{document.execCommand('copy');done();}catch(e){b.textContent='Hold URL above to copy';}document.body.removeChild(t);};"
+"if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(scUrl).then(done).catch(fallback);}else{fallback();}}"
 "const picker=document.getElementById('picker'),bar=document.getElementById('bar'),"
 "fill=document.getElementById('fill'),status=document.getElementById('status'),"
 "list=document.getElementById('list');"
@@ -782,6 +795,13 @@ static DWORD WINAPI accept_loop_thread(LPVOID param) {
 }
 
 int main(int argc, char **argv) {
+    /* Enforce single instance so duplicate tray icons never appear */
+    HANDLE mutex = CreateMutexA(NULL, TRUE, "Local\\CrossDropSingleInstance");
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mutex);
+        return 0;
+    }
+
     init_default_drop_dir();
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
