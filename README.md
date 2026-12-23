@@ -1,77 +1,67 @@
-# crossdrop — AirDrop → Windows PC (and Android) Research & Build Guide
+# crossdrop
 
-This folder is a **portable knowledge pack** created on macOS so you can move directly to your Windows PC without needing to reverse-engineer AirDrop from scratch on your MacBook.
+A **tiny, standalone native Windows executable (`crossdrop.exe`, ~33 KB)** for fast, private **iPhone ↔ Windows PC** file transfers over local Wi-Fi — **zero venv, zero Python runtime, zero external dependencies, zero App Store installs.**
 
----
-
-## 1. Do You Need to Research Anything on This MacBook?
-
-**No, not for learning or implementing the protocol.**
-
-- The AirDrop protocol has already been reverse-engineered and documented in open-source repositories (primarily by **SEEMOO Lab**).
-- You **do not** need to install anything on macOS or iPhone.
-- The only time you will need your MacBook or iPhone later is as a **sender / test device** (set AirDrop to **"Everyone for 10 Minutes"** and watch whether your receiver gets discovered and accepts a file).
+Uses your Windows 11 **mDNS `.local` hostname** so the URL never changes when your `192.168.x.x` IP changes.
 
 ---
 
-## 2. How AirDrop Works (The 4 Layers)
+## Run It
 
-AirDrop is not just Bluetooth or normal Wi-Fi. It is a multi-layer stack:
+```powershell
+.\crossdrop.exe
+```
 
-1. **Discovery Trigger (Bluetooth Low Energy / BLE)**
-   - The sender broadcasts a proprietary Apple Continuity / AirDrop BLE advertisement to wake up nearby Apple devices and prompt them to spin up peer-to-peer Wi-Fi.
-2. **Peer-to-Peer Wi-Fi Link**
-   - **Legacy / Classic (AWDL):** Apple Wireless Direct Link — a proprietary Apple Wi-Fi mesh/P2P protocol (uses custom 802.11 action frames and channel hopping, exposed as `awdl0` on macOS).
-   - **Modern (Wi-Fi Aware / NAN — iOS 26 / 2025–2026):** Under EU DMA interoperability mandates, Apple added support for the open **Wi-Fi Aware** (Neighbor Awareness Networking) standard. This is what enabled Android's **Quick Share ↔ AirDrop** interoperability (requiring AirDrop set to **"Everyone for 10 Minutes"**).
-3. **Service Discovery (mDNS / Bonjour)**
-   - Over the P2P link, the receiver advertises `_airdrop._tcp.local.` (port `8770` by default) with TXT flags describing supported capabilities.
-4. **File Transfer (HTTPS over IPv6 link-local)**
-   - `POST /Discover` — exchanges basic device/contact info (binary plist).
-   - `POST /Ask` — asks the receiver to accept the transfer (includes file metadata/thumbnails).
-   - `POST /Upload` — streams the file(s) as a gzipped `cpio` archive (`application/x-cpio`).
+Optional flags:
+```powershell
+.\crossdrop.exe --port 8770 --dir D:\Drops
+```
 
----
-
-## 3. Key GitHub Repositories to Study
-
-Clone or read these on your Windows PC to understand every packet and endpoint:
-
-- **OpenDrop (AirDrop application layer, Python)**
-  https://github.com/seemoo-lab/opendrop
-  Implements BLE trigger awareness, mDNS, TLS/HTTPS endpoints (`/Discover`, `/Ask`, `/Upload`), and `cpio` packaging.
-- **OWL — Open Wireless Link (AWDL link layer, C)**
-  https://github.com/seemoo-lab/owl
-  Open-source reimplementation of Apple's AWDL protocol for Linux.
-- **OpenNAN (Wi-Fi Aware / NAN stack, C)**
-  https://github.com/seemoo-lab/opennan
-  Open-source Neighbor Awareness Networking stack for Linux (useful for studying the newer NAN-based interoperability direction).
-- **Espressif Wi-Fi Aware Apps (reference)**
-  https://github.com/espressif/esp-wifi-apps
-  Reference examples for Wi-Fi Aware service discovery and data paths on embedded hardware.
+On startup it prints:
+- **mDNS URL (stable):** `http://<your-hostname>.local:8770` *(recommended — survives IP changes)*
+- **IP URL (fallback):** `http://192.168.x.x:8770`
+- **Drop folder:** `%USERPROFILE%\Downloads\CrossDrop`
 
 ---
 
-## 4. Windows PC Reality Check & Engineering Paths
+## Use on Your iPhone
 
-### Hard Constraint: Windows Drivers & WSL2
-- **Standard Windows Wi-Fi drivers do not expose AWDL** and cannot natively speak Apple's proprietary frames.
-- **WSL2 is NOT supported by OWL** (`seemoo-lab/owl` explicitly advises against VMs and WSL2). WSL2 lacks native `mac80211`/`cfg80211` wireless stacks, and USB/IP passthrough breaks active monitor mode / low-level ACK timing.
+### Option 1: Safari (no setup)
+1. Open **`http://laptop-phvrk8ch.local:8770`** in Safari on your iPhone (same Wi-Fi).
+2. Tap **Choose Photos or Files to Send** to upload with live progress bar.
+3. Under **Files on PC**, tap **Save** to pull files from your PC to your iPhone.
 
-### Your Realistic Options
-
-| Option | True AirDrop from Mac/iPhone? | Needs Mac/iPhone Install? | Notes |
-| --- | --- | --- | --- |
-| **A. Bare-metal Linux + `owl` + `opendrop`** | Yes (AWDL) | No | Requires a compatible Wi-Fi adapter with active monitor mode & frame injection (e.g., Atheros AR9271 / AR9280) on native Linux (or a Raspberry Pi / mini-PC bridging files to Windows over LAN). |
-| **B. Wi-Fi Aware (NAN) Receiver Research** | Emerging / OS- & chip-dependent | No | Mirrors how Quick Share ↔ AirDrop works on newer iOS (with **"Everyone for 10 Minutes"**). Check whether your Windows/Android Wi-Fi hardware and drivers expose Wi-Fi Aware APIs. |
-| **C. Zero-Install Web Fallback (`PairDrop` / `Snapdrop`)** | No (uses browser over LAN) | No | Open in Safari on iPhone/Mac and a browser on Windows for immediate file sharing while working on the real protocol project. |
+### Option 2: One-Tap Share Sheet (iOS Shortcut)
+Create a 2-action Shortcut named **Send to PC**:
+1. **Receive** *Any* input from **Share Sheet**.
+2. **Get Contents of URL**:
+   - URL: `http://laptop-phvrk8ch.local:8770/upload`
+   - Method: `POST`
+   - Headers: `X-Filename` → *Name* (Shortcut Input)
+   - Request Body: `File` → *Shortcut Input*
 
 ---
 
-## 5. Recommended Next Steps on Your Windows PC
+## Windows Firewall (first time only)
 
-1. Move/copy this folder to your Windows PC (or keep it as notes in a new repo).
-2. Read `seemoo-lab/opendrop` first to understand the HTTP/plist/`cpio` transfer layer (easiest part, pure Python).
-3. Decide your target link layer:
-   - For **working native AirDrop right away**: plan around a **bare-metal Linux** environment (live USB, dual-boot, or a cheap Raspberry Pi + AR9271 dongle that forwards received files to Windows).
-   - For **modern cross-platform research**: investigate **Wi-Fi Aware / NAN** support on your Windows Wi-Fi chipset and on Android (`android.net.wifi.aware`).
-4. Keep your MacBook/iPhone untouched and only use them as test senders with AirDrop set to **"Everyone for 10 Minutes"**.
+If your iPhone can't reach the PC on your home Wi-Fi, allow port `8770` on **Private** networks (run in an elevated PowerShell):
+
+```powershell
+New-NetFirewallRule -DisplayName "crossdrop" -Direction Inbound -Protocol TCP -LocalPort 8770 -Action Allow -Profile Private
+```
+
+---
+
+## Build From Source (MinGW64 GCC or CMake)
+
+```powershell
+# Direct GCC (produces ~33 KB stripped exe)
+gcc -O2 -Wall -Wextra -Wno-format-truncation -D_CRT_SECURE_NO_WARNINGS -DWIN32_LEAN_AND_MEAN native\main.c -o crossdrop.exe -lws2_32 -lshell32 -s -static-libgcc
+
+# Or CMake
+cmake -B build && cmake --build build --config Release
+```
+
+## Notes
+- The earlier Python AirDrop/NAN prototype files are still present in `crossdrop/` and can be removed if you want a pure C repository.
+- Windows 11 does not expose public third-party Wi-Fi Aware / NAN APIs, so native Apple AirDrop sheet discovery is not possible on Windows 11 without separate Linux hardware (AWDL). This standalone LAN + mDNS server solves iPhone ↔ Windows transfer directly on Windows 11 with a single ~33 KB binary.
