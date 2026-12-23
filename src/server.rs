@@ -1,8 +1,7 @@
-//! Secure, multithreaded HTTP/HTTPS (Windows SChannel) server for crossdrop.
+//! Secure, multithreaded HTTP/1.1 server for crossdrop.
 //!
-//! Security hardening for private & public Wi-Fi:
-//! - Optional TLS/HTTPS using a local Root CA + Windows SChannel (`native-tls`)
-//! - CSPRNG pairing key (`?k=<token>`, `X-CrossDrop-Key` header, or `HttpOnly; SameSite=Strict` cookie)
+//! Security hardening:
+//! - Persistent CSPRNG pairing key (`?k=<token>`, `X-CrossDrop-Key` header, or `HttpOnly; SameSite=Strict` cookie)
 //! - Constant-time token comparison (`ct_eq`)
 //! - Per-IP rate limiting (5 failures/min -> 5 min lockout)
 //! - Strict security headers (no wildcard CORS, nosniff, DENY framing, CSP, no-referrer)
@@ -12,17 +11,14 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use native_tls::TlsAcceptor;
-
 use crate::security::{ct_eq, resolve_contained_file, sanitize_filename, RateLimiter};
-use crate::tls::read_ca_cer;
 use crate::ui::prompt_accept_card;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -36,8 +32,8 @@ pub struct ServerState {
     pub token: RwLock<String>,
     pub limiter: RateLimiter,
     pub active_clients: AtomicUsize,
-    pub tls: Option<TlsAcceptor>,
     pub notify_fn: fn(&str, &str),
+    pub on_received_fn: fn(&Path),
 }
 
 impl ServerState {
@@ -49,10 +45,6 @@ impl ServerState {
         if let Ok(mut t) = self.token.write() {
             *t = new_tok;
         }
-    }
-
-    pub fn is_https(&self) -> bool {
-        self.tls.is_some()
     }
 }
 
@@ -74,17 +66,7 @@ pub fn run_server(listener: TcpListener, state: Arc<ServerState>) {
                 .peer_addr()
                 .map(|a| a.ip())
                 .unwrap_or(IpAddr::from([127, 0, 0, 1]));
-
-            if let Some(acceptor) = &st.tls {
-                match acceptor.accept(stream) {
-                    Ok(tls_stream) => handle_conn(tls_stream, peer_ip, &st),
-                    Err(_) => {
-                        // Client rejected untrusted cert or closed TLS handshake
-                    }
-                }
-            } else {
-                handle_conn(stream, peer_ip, &st);
-            }
+            handle_conn(stream, peer_ip, &st);
         });
     }
 }
@@ -96,7 +78,7 @@ impl Drop for ClientGuard<'_> {
     }
 }
 
-fn handle_conn<S: Read + Write>(stream: S, peer_ip: IpAddr, state: &ServerState) {
+fn handle_conn(stream: TcpStream, peer_ip: IpAddr, state: &ServerState) {
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, stream);
 
     if state.limiter.is_locked(peer_ip) {
@@ -168,23 +150,6 @@ fn handle_conn<S: Read + Write>(stream: S, peer_ip: IpAddr, state: &ServerState)
         None => (raw_target.as_str(), ""),
     };
 
-    // Public CA certificate download is intentionally unauthenticated (contains no secret key)
-    if method == "GET" && path == "/ca.cer" {
-        if let Some(ca_bytes) = read_ca_cer() {
-            send_response(
-                reader.get_mut(),
-                200,
-                "OK",
-                "application/x-x509-ca-cert",
-                &ca_bytes,
-                &[("Content-Disposition", "attachment; filename=\"crossdrop-CA.cer\"")],
-            );
-        } else {
-            send_response(reader.get_mut(), 404, "Not Found", "text/plain", b"HTTPS not enabled", &[]);
-        }
-        return;
-    }
-
     let expected_tok = state.current_token();
     let q_tok = query_param(query, "k");
     let h_tok = header_value(&headers, "x-crossdrop-key").map(|s| s.to_string());
@@ -211,18 +176,8 @@ fn handle_conn<S: Read + Write>(stream: S, peer_ip: IpAddr, state: &ServerState)
 
     match (method.as_str(), path) {
         ("GET", "/") => {
-            let secure_attr = if state.is_https() { "; Secure" } else { "" };
-            let cookie_hdr = format!("cd_tok={expected_tok}; Path=/; HttpOnly; SameSite=Strict{secure_attr}");
-            let mode_badge = if state.is_https() {
-                "<span class=\"badge\">HTTPS · Paired</span>"
-            } else {
-                "<span class=\"badge\">Paired</span>"
-            };
-            let tls_card = if state.is_https() { TLS_CARD_HTML } else { "" };
-            let html = HTML_PAGE
-                .replace("__TOKEN__", &expected_tok)
-                .replace("__MODE_BADGE__", mode_badge)
-                .replace("__TLS_CARD__", tls_card);
+            let cookie_hdr = format!("cd_tok={expected_tok}; Path=/; HttpOnly; SameSite=Strict");
+            let html = HTML_PAGE.replace("__TOKEN__", &expected_tok);
             send_response(
                 reader.get_mut(),
                 200,
@@ -612,7 +567,8 @@ fn handle_upload<S: Read + Write>(
         return;
     }
 
-    let msg = format!("{safe} ({size_str}) saved to CrossDrop");
+    (state.on_received_fn)(&dest);
+    let msg = format!("{safe} ({size_str}) saved — click to open");
     (state.notify_fn)("crossdrop - File Received", &msg);
 
     let resp = format!("{{\"ok\":true,\"file\":\"{}\",\"bytes\":{written}}}", json_escape(&safe));
@@ -637,14 +593,6 @@ const UNAUTHORIZED_HTML: &str = r##"<!doctype html><html lang="en"><head><meta c
 h1{margin:0 0 8px;font-size:20px}p{margin:0;color:#9aa3b2;font-size:14px;line-height:1.5}</style></head>
 <body><div class="card"><h1>Pairing Key Required</h1>
 <p>Scan the QR code in the <b>crossdrop</b> tray window on your Windows PC to connect securely.</p></div></body></html>"##;
-
-const TLS_CARD_HTML: &str = r##"<div class="card"><div class="ctitle">One-Time iPhone HTTPS Trust</div>
-<div class="steps">
-<b>1.</b> Tap <b>Download CA Certificate</b> below &rarr; tap <b>Allow</b>.<br>
-<b>2.</b> Open iPhone <b>Settings</b> &rarr; <b>Profile Downloaded</b> &rarr; tap <b>Install</b>.<br>
-<b>3.</b> Go to <b>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</b> &rarr; turn ON <b>crossdrop Local CA</b>.
-</div>
-<a class="btn btn-sec" href="/ca.cer" style="margin-top:12px">Download CA Certificate (iPhone)</a></div>"##;
 
 const HTML_PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>crossdrop</title>
@@ -674,7 +622,7 @@ input[type=file]{display:none}
 .badge{display:inline-block;margin-left:8px;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:600;background:#163022;color:#4ade80;vertical-align:middle}
 .urlbox{background:#0f1115;border:1px solid #262b36;border-radius:10px;padding:10px 12px;font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all;margin:10px 0;-webkit-user-select:all;user-select:all}
 </style></head><body><div class="wrap">
-<h1>crossdrop __MODE_BADGE__</h1>
+<h1>crossdrop <span class="badge">Paired</span></h1>
 <div class="sub">Direct Wi-Fi transfer &middot; iPhone &harr; Windows PC</div>
 <div class="card">
 <label class="btn" for="picker">Choose Photos or Files to Send</label>
@@ -684,11 +632,10 @@ input[type=file]{display:none}
 <div class="card"><div class="ctitle">Files on PC</div>
 <ul class="list" id="list"><li class="empty">Loading...</li></ul>
 <div class="steps" style="margin-top:8px;font-size:12px">Tap <b>Save</b> next to any file, then check the <b>&darr;</b> icon in Safari or the <b>Files</b> app &rarr; <b>Downloads</b>.</div></div>
-__TLS_CARD__
 <div class="card"><div class="ctitle">One-Tap iPhone Share Sheet Shortcut</div>
 <div class="steps">
 <b>1.</b> Open <b>Shortcuts</b> &rarr; tap <b>+</b> &rarr; rename it to <b>CrossDrop</b>.<br>
-<b>2.</b> Add action <b>Get Contents of URL</b> and paste this URL:</div>
+<b>2.</b> Add action <b>Get Contents of URL</b> and paste this URL (includes your pairing key):</div>
 <div id="scurl" class="urlbox"></div>
 <div class="steps" style="margin-bottom:12px">
 <b>3.</b> Tap the arrow on the action &rarr; set <b>Method</b> to <b>POST</b>.<br>
