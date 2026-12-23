@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crossdrop"
+version = "0.1.0"
+description = "Cross-platform AirDrop-compatible protocol engine with pluggable transport (LAN, BLE trigger, Wi-Fi Aware/NAN)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "zeroconf>=0.132.0",
+    "cryptography>=42.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+crossdrop = "crossdrop.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["crossdrop*"]
