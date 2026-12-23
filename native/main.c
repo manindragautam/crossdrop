@@ -14,6 +14,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <objbase.h>
 
 #include <ctype.h>
 #include <stdint.h>
@@ -454,10 +456,54 @@ static void copy_text_to_clipboard(const char *text) {
 static void show_notification(const char *title, const char *message) {
     if (!g_tray_ready) return;
     g_nid.uFlags = NIF_INFO;
-    g_nid.dwInfoFlags = NIIF_INFO;
+    g_nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+    if (!g_nid.hBalloonIcon) {
+        g_nid.hBalloonIcon = (HICON)LoadImageA(
+            GetModuleHandleA(NULL), MAKEINTRESOURCEA(1),
+            IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR
+        );
+    }
     snprintf(g_nid.szInfoTitle, sizeof(g_nid.szInfoTitle), "%s", title);
     snprintf(g_nid.szInfo, sizeof(g_nid.szInfo), "%s", message);
     Shell_NotifyIconA(NIM_MODIFY, &g_nid);
+}
+
+static void ensure_start_menu_shortcut(void) {
+    char programs_dir[MAX_PATH];
+    if (FAILED(SHGetFolderPathA(NULL, CSIDL_PROGRAMS, NULL, 0, programs_dir))) {
+        return;
+    }
+    char lnk_path[MAX_PATH];
+    snprintf(lnk_path, sizeof(lnk_path), "%s\\crossdrop.lnk", programs_dir);
+
+    char exe_path[MAX_PATH];
+    GetModuleFileNameA(NULL, exe_path, sizeof(exe_path));
+
+    char work_dir[MAX_PATH];
+    snprintf(work_dir, sizeof(work_dir), "%s", exe_path);
+    char *slash = strrchr(work_dir, '\\');
+    if (slash) *slash = '\0';
+
+    if (SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) {
+        IShellLinkA *sl = NULL;
+        if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                       &IID_IShellLinkA, (void **)&sl)) && sl) {
+            sl->lpVtbl->SetPath(sl, exe_path);
+            sl->lpVtbl->SetWorkingDirectory(sl, work_dir);
+            sl->lpVtbl->SetIconLocation(sl, exe_path, 0);
+            sl->lpVtbl->SetDescription(sl, "crossdrop - LAN File Drop Server");
+
+            IPersistFile *pf = NULL;
+            if (SUCCEEDED(sl->lpVtbl->QueryInterface(sl, &IID_IPersistFile, (void **)&pf)) && pf) {
+                WCHAR wpath[MAX_PATH];
+                MultiByteToWideChar(CP_ACP, 0, lnk_path, -1, wpath, MAX_PATH);
+                pf->lpVtbl->Save(pf, wpath, TRUE);
+                pf->lpVtbl->Release(pf);
+            }
+            sl->lpVtbl->Release(sl);
+        }
+        CoUninitialize();
+    }
 }
 
 static void open_drop_folder_cb(void) {
@@ -818,6 +864,7 @@ int main(int argc, char **argv) {
 
     ensure_dir_exists(g_drop_dir);
     ensure_firewall_rule(g_port);
+    ensure_start_menu_shortcut();
     if (!startup_is_enabled()) {
         startup_set_enabled(1);
     }
