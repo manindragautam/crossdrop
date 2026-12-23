@@ -277,6 +277,7 @@ pub struct MainWinCallbacks {
     pub on_open: fn(),
     pub on_copy: fn(),
     pub on_regen: fn(),
+    pub on_drop_files: fn(Vec<std::path::PathBuf>),
 }
 
 struct MainWinState {
@@ -416,8 +417,8 @@ unsafe extern "system" fn main_win_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: L
             // Hint
             SelectObject(hdc, st.f_sub);
             SetTextColor(hdc, muted);
-            let rh = RECT { left: sc(20), top: qr_card.bottom + sc(10), right: cr.right - sc(20), bottom: qr_card.bottom + sc(28) };
-            draw_text(hdc, "Scan with iPhone Camera (includes pairing key)", rh, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+            let rh = RECT { left: sc(16), top: qr_card.bottom + sc(10), right: cr.right - sc(16), bottom: qr_card.bottom + sc(28) };
+            draw_text(hdc, "Scan QR to connect · Drop files here to send", rh, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             // URL pill
             let upill = RECT { left: sc(22), top: rh.bottom + sc(6), right: cr.right - sc(22), bottom: rh.bottom + sc(40) };
@@ -515,6 +516,31 @@ unsafe extern "system" fn main_win_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: L
             }
             0
         }
+        WM_DROPFILES => {
+            let hdrop = wp as HANDLE;
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, ptr::null_mut(), 0);
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, ptr::null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
+                let s = String::from_utf16_lossy(&buf[..len as usize]);
+                let p = std::path::PathBuf::from(s);
+                if p.is_file() {
+                    paths.push(p);
+                }
+            }
+            DragFinish(hdrop);
+            if !paths.is_empty() {
+                if let Some(cb) = &st.cb {
+                    (cb.on_drop_files)(paths);
+                }
+            }
+            0
+        }
         WM_CLOSE => {
             ShowWindow(hwnd, SW_HIDE);
             0
@@ -609,6 +635,7 @@ pub fn show_main_window(url: &str, allow_public: bool, cb: MainWinCallbacks) {
             ptr::null_mut(),
         );
         *ptr::addr_of_mut!(MAIN_HWND) = new_hwnd;
+        DragAcceptFiles(new_hwnd, 1);
         apply_dwm_style(new_hwnd, dark);
         ShowWindow(new_hwnd, SW_SHOW);
         SetForegroundWindow(new_hwnd);

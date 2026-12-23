@@ -165,7 +165,17 @@ pub const WM_RBUTTONUP: UINT = 0x0205;
 pub const WM_CONTEXTMENU: UINT = 0x007B;
 pub const WM_APP: UINT = 0x8000;
 pub const WM_TRAYICON: UINT = WM_APP + 1;
+pub const WM_COPYDATA: UINT = 0x004A;
+pub const WM_DROPFILES: UINT = 0x0233;
 pub const NIN_BALLOONUSERCLICK: UINT = 0x0405;
+pub const COPYDATA_SHARE_FILE: usize = 0x4344_5348; // "CDSH"
+
+#[repr(C)]
+pub struct COPYDATASTRUCT {
+    pub dwData: usize,
+    pub cbData: DWORD,
+    pub lpData: *mut c_void,
+}
 
 pub const WS_OVERLAPPED: DWORD = 0x0000_0000;
 pub const WS_CAPTION: DWORD = 0x00C0_0000;
@@ -249,6 +259,7 @@ pub const MB_ICONERROR: UINT = 0x10;
 pub const MB_ICONQUESTION: UINT = 0x20;
 pub const IDYES: c_int = 6;
 pub const CSIDL_PROGRAMS: c_int = 0x0002;
+pub const CSIDL_SENDTO: c_int = 0x0009;
 pub const COINIT_APARTMENTTHREADED: DWORD = 0x2;
 pub const CLSCTX_INPROC_SERVER: DWORD = 0x1;
 
@@ -308,6 +319,8 @@ extern "system" {
         lpParam: *mut c_void,
     ) -> HWND;
     pub fn DestroyWindow(hWnd: HWND) -> BOOL;
+    pub fn FindWindowA(lpClassName: *const c_char, lpWindowName: *const c_char) -> HWND;
+    pub fn SendMessageA(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn IsWindow(hWnd: HWND) -> BOOL;
     pub fn ShowWindow(hWnd: HWND, nCmdShow: c_int) -> BOOL;
     pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
@@ -432,6 +445,9 @@ extern "system" {
         dwFlags: DWORD,
         pszPath: *mut c_char,
     ) -> HRESULT;
+    pub fn DragAcceptFiles(hWnd: HWND, fAccept: BOOL);
+    pub fn DragQueryFileW(hDrop: HANDLE, iFile: UINT, lpszFile: *mut u16, cch: UINT) -> UINT;
+    pub fn DragFinish(hDrop: HANDLE);
 }
 
 #[link(name = "dwmapi")]
@@ -804,8 +820,7 @@ pub fn is_public_network() -> bool {
     s.trim().eq_ignore_ascii_case("Public")
 }
 
-/// Creates a Start Menu shortcut `%APPDATA%\Microsoft\Windows\Start Menu\Programs\crossdrop.lnk` via COM.
-pub fn ensure_start_menu_shortcut() {
+fn create_shortcut_in_csidl(csidl: c_int, filename: &str, description: &str) {
     const CLSID_SHELL_LINK: GUID = GUID {
         Data1: 0x0002_1401,
         Data2: 0x0000,
@@ -849,15 +864,15 @@ pub fn ensure_start_menu_shortcut() {
         Save: unsafe extern "system" fn(*mut c_void, *const u16, BOOL) -> HRESULT,
     }
 
-    let mut programs_buf = [0u8; 260];
+    let mut folder_buf = [0u8; 260];
     unsafe {
-        if SHGetFolderPathA(ptr::null_mut(), CSIDL_PROGRAMS, ptr::null_mut(), 0, programs_buf.as_mut_ptr() as *mut c_char) < 0 {
+        if SHGetFolderPathA(ptr::null_mut(), csidl, ptr::null_mut(), 0, folder_buf.as_mut_ptr() as *mut c_char) < 0 {
             return;
         }
     }
-    let nul = programs_buf.iter().position(|&b| b == 0).unwrap_or(0);
-    let programs_dir = String::from_utf8_lossy(&programs_buf[..nul]);
-    let lnk_path = format!("{programs_dir}\\crossdrop.lnk");
+    let nul = folder_buf.iter().position(|&b| b == 0).unwrap_or(0);
+    let folder = String::from_utf8_lossy(&folder_buf[..nul]);
+    let lnk_path = format!("{folder}\\{filename}");
     let exe_path = current_exe_path();
     let work_dir = Path::new(&exe_path)
         .parent()
@@ -867,7 +882,7 @@ pub fn ensure_start_menu_shortcut() {
     let (Ok(cexe), Ok(cwork), Ok(cdesc)) = (
         CString::new(exe_path.as_str()),
         CString::new(work_dir.as_str()),
-        CString::new("crossdrop - Secure LAN File Drop"),
+        CString::new(description),
     ) else {
         return;
     };
@@ -895,6 +910,39 @@ pub fn ensure_start_menu_shortcut() {
         }
         CoUninitialize();
     }
+}
+
+/// Creates a Start Menu shortcut `%APPDATA%\Microsoft\Windows\Start Menu\Programs\crossdrop.lnk` via COM.
+pub fn ensure_start_menu_shortcut() {
+    create_shortcut_in_csidl(CSIDL_PROGRAMS, "crossdrop.lnk", "crossdrop - Secure LAN File Drop");
+}
+
+/// Creates a Windows Explorer "Send to -> crossdrop" shortcut via COM.
+pub fn ensure_sendto_shortcut() {
+    create_shortcut_in_csidl(CSIDL_SENDTO, "crossdrop.lnk", "Send file to phone via crossdrop");
+}
+
+/// Sends file paths to an already-running crossdrop tray instance via WM_COPYDATA.
+pub fn forward_files_to_running_instance(files: &[String]) -> bool {
+    let hwnd = unsafe { FindWindowA(c"CrossDropTrayClass".as_ptr(), c"crossdrop".as_ptr()) };
+    if hwnd.is_null() {
+        return false;
+    }
+    for f in files {
+        let bytes = f.as_bytes();
+        if bytes.is_empty() {
+            continue;
+        }
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_SHARE_FILE,
+            cbData: bytes.len() as DWORD,
+            lpData: bytes.as_ptr() as *mut c_void,
+        };
+        unsafe {
+            SendMessageA(hwnd, WM_COPYDATA, 0, (&cds as *const COPYDATASTRUCT) as LPARAM);
+        }
+    }
+    true
 }
 
 pub fn acquire_single_instance_mutex() -> Option<HANDLE> {

@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -30,6 +30,7 @@ pub struct ServerState {
     pub drop_dir: PathBuf,
     pub auto_accept: bool,
     pub token: RwLock<String>,
+    pub shared_files: Mutex<Vec<PathBuf>>,
     pub limiter: RateLimiter,
     pub active_clients: AtomicUsize,
     pub notify_fn: fn(&str, &str),
@@ -45,6 +46,29 @@ impl ServerState {
         if let Ok(mut t) = self.token.write() {
             *t = new_tok;
         }
+    }
+
+    pub fn add_shared_file(&self, path: PathBuf) {
+        if !path.is_file() {
+            return;
+        }
+        if let Ok(mut list) = self.shared_files.lock() {
+            if !list.iter().any(|p| p == &path) {
+                list.insert(0, path);
+            }
+        }
+    }
+
+    pub fn find_shared_file(&self, safe_name: &str) -> Option<PathBuf> {
+        let list = self.shared_files.lock().ok()?;
+        list.iter()
+            .find(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .map(|n| sanitize_filename(&n.to_string_lossy()) == safe_name)
+                        .unwrap_or(false)
+            })
+            .cloned()
     }
 }
 
@@ -187,10 +211,10 @@ fn handle_conn(stream: TcpStream, peer_ip: IpAddr, state: &ServerState) {
                 &[("Set-Cookie", cookie_hdr.as_str())],
             );
         }
-        ("GET", "/api/files") => handle_list_files(reader.get_mut(), &state.drop_dir),
+        ("GET", "/api/files") => handle_list_files(reader.get_mut(), state),
         ("GET", p) if p.starts_with("/download/") => {
             let encoded = &p["/download/".len()..];
-            handle_download(reader.get_mut(), &state.drop_dir, encoded);
+            handle_download(reader.get_mut(), state, encoded);
         }
         ("POST", "/api/upload") | ("POST", "/upload") => {
             handle_upload(&mut reader, state, query, &headers, peer_ip);
@@ -413,16 +437,37 @@ fn unique_dest_path(drop_dir: &Path, safe_name: &str) -> PathBuf {
     first
 }
 
-fn handle_list_files<W: Write>(out: &mut W, drop_dir: &Path) {
+fn handle_list_files<W: Write>(out: &mut W, state: &ServerState) {
     let mut entries = Vec::new();
-    if let Ok(rd) = fs::read_dir(drop_dir) {
+    let mut seen = std::collections::HashSet::new();
+
+    // Shared files dragged onto QR window or sent via Windows "Send to -> crossdrop"
+    if let Ok(list) = state.shared_files.lock() {
+        for p in list.iter() {
+            let Ok(meta) = p.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(os_name) = p.file_name() else { continue };
+            let name = os_name.to_string_lossy().into_owned();
+            if seen.insert(name.clone()) {
+                entries.push(format!(
+                    "{{\"name\":\"{}\",\"size\":{}}}",
+                    json_escape(&name),
+                    meta.len()
+                ));
+            }
+        }
+    }
+
+    if let Ok(rd) = fs::read_dir(&state.drop_dir) {
         for item in rd.flatten() {
             let Ok(meta) = item.metadata() else { continue };
             if !meta.is_file() {
                 continue;
             }
             let name = item.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".crossdrop.part") {
+            if name.ends_with(".crossdrop.part") || !seen.insert(name.clone()) {
                 continue;
             }
             entries.push(format!(
@@ -436,9 +481,12 @@ fn handle_list_files<W: Write>(out: &mut W, drop_dir: &Path) {
     send_response(out, 200, "OK", "application/json", json.as_bytes(), &[]);
 }
 
-fn handle_download<W: Write>(out: &mut W, drop_dir: &Path, encoded_name: &str) {
+fn handle_download<W: Write>(out: &mut W, state: &ServerState, encoded_name: &str) {
     let safe = sanitize_filename(&url_decode(encoded_name));
-    let Some(full) = resolve_contained_file(drop_dir, &safe) else {
+    let full = state
+        .find_shared_file(&safe)
+        .or_else(|| resolve_contained_file(&state.drop_dir, &safe));
+    let Some(full) = full else {
         send_response(out, 404, "Not Found", "text/plain", b"Not found", &[]);
         return;
     };

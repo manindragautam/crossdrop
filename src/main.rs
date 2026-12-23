@@ -13,7 +13,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use security::{generate_token, load_or_create_token, save_token, RateLimiter};
@@ -169,6 +169,31 @@ fn on_toggle_public_cb() {
     }
 }
 
+fn share_files_cb(paths: Vec<PathBuf>) {
+    let mut added = Vec::new();
+    unsafe {
+        if let Some(app) = (*ptr::addr_of!(APP)).as_ref() {
+            if let Some(srv) = &app.server {
+                for p in paths {
+                    if p.is_file() {
+                        if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                            added.push(name);
+                        }
+                        srv.add_shared_file(p);
+                    }
+                }
+            }
+        }
+    }
+    if added.len() == 1 {
+        let msg = format!("{} is now ready to save on your phone", added[0]);
+        show_notification("crossdrop - Ready to Send", &msg);
+    } else if added.len() > 1 {
+        let msg = format!("{} files are now ready to save on your phone", added.len());
+        show_notification("crossdrop - Ready to Send", &msg);
+    }
+}
+
 fn open_qr_window() {
     let url = current_pairing_url();
     let allow_public = unsafe { (*ptr::addr_of!(APP)).as_ref().is_some_and(|a| a.allow_public) };
@@ -179,6 +204,7 @@ fn open_qr_window() {
             on_open: on_open_cb,
             on_copy: on_copy_cb,
             on_regen: on_regen_cb,
+            on_drop_files: share_files_cb,
         },
     );
 }
@@ -220,6 +246,18 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: L
             on_toast_clicked();
         }
         return 0;
+    } else if msg == WM_COPYDATA {
+        let cds = lp as *const COPYDATASTRUCT;
+        if !cds.is_null() && (*cds).dwData == COPYDATA_SHARE_FILE && !(*cds).lpData.is_null() && (*cds).cbData > 0 {
+            let slice = core::slice::from_raw_parts((*cds).lpData as *const u8, (*cds).cbData as usize);
+            let s = String::from_utf8_lossy(slice);
+            let p = PathBuf::from(s.as_ref());
+            if p.is_file() {
+                share_files_cb(vec![p]);
+                open_qr_window();
+            }
+        }
+        return 1;
     } else if msg == WM_DESTROY {
         if let Some(app) = (*ptr::addr_of_mut!(APP)).as_mut() {
             if app.tray_ready {
@@ -240,15 +278,12 @@ fn default_drop_dir() -> PathBuf {
 }
 
 fn main() {
-    let Some(_mutex) = acquire_single_instance_mutex() else {
-        return;
-    };
-
     let mut port = DEFAULT_PORT;
     let mut drop_dir = default_drop_dir();
     let mut auto_accept = false;
     let mut allow_public = load_allow_public();
     let mut force_firewall = false;
+    let mut initial_share_files: Vec<String> = Vec::new();
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -275,14 +310,26 @@ fn main() {
                 save_allow_public(false);
                 force_firewall = true;
             }
+            other if !other.starts_with('-') => {
+                initial_share_files.push(other.to_string());
+            }
             _ => {}
         }
         i += 1;
     }
 
+    // If another instance is already running, forward any "Send to" file paths and exit
+    let Some(_mutex) = acquire_single_instance_mutex() else {
+        if !initial_share_files.is_empty() {
+            forward_files_to_running_instance(&initial_share_files);
+        }
+        return;
+    };
+
     let _ = fs::create_dir_all(&drop_dir);
     ensure_firewall_rule(port, allow_public, force_firewall);
     ensure_start_menu_shortcut();
+    ensure_sendto_shortcut();
     if !startup_is_enabled() {
         startup_set_enabled(true);
     }
@@ -303,6 +350,7 @@ fn main() {
         drop_dir: drop_dir.clone(),
         auto_accept,
         token: RwLock::new(token),
+        shared_files: Mutex::new(Vec::new()),
         limiter: RateLimiter::new(),
         active_clients: AtomicUsize::new(0),
         notify_fn: show_notification,
@@ -369,8 +417,14 @@ fn main() {
         });
     }
 
-    let ready_msg = format!("Ready at http://{hostname}.local:{port} (scan QR to pair)");
-    show_notification("crossdrop is ready", &ready_msg);
+    let scheme_msg = format!("Ready at http://{hostname}.local:{port} (scan QR to pair)");
+    show_notification("crossdrop is ready", &scheme_msg);
+
+    if !initial_share_files.is_empty() {
+        let paths: Vec<PathBuf> = initial_share_files.into_iter().map(PathBuf::from).collect();
+        share_files_cb(paths);
+        open_qr_window();
+    }
 
     thread::spawn(move || run_server(listener, server_state));
 
