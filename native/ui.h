@@ -453,9 +453,13 @@ static LRESULT CALLBACK main_win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         RECT box = {ui_sc(24, d), sy + ui_sc(3, d), ui_sc(40, d), sy + ui_sc(19, d)};
         ui_draw_rounded_rect(hdc, box, ui_sc(4, d), on ? accent : card, on ? accent : border);
         if (on) {
-            SelectObject(hdc, st->f_btn);
-            SetTextColor(hdc, RGB(255, 255, 255));
-            DrawTextA(hdc, "✓", -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            HPEN cpen = CreatePen(PS_SOLID, ui_sc(2, d), RGB(255, 255, 255));
+            HGDIOBJ ocp = SelectObject(hdc, cpen);
+            MoveToEx(hdc, box.left + ui_sc(3, d), box.top + ui_sc(8, d), NULL);
+            LineTo(hdc, box.left + ui_sc(6, d), box.top + ui_sc(12, d));
+            LineTo(hdc, box.left + ui_sc(13, d), box.top + ui_sc(4, d));
+            SelectObject(hdc, ocp);
+            DeleteObject(cpen);
         }
         SelectObject(hdc, st->f_sub);
         SetTextColor(hdc, muted);
